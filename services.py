@@ -1,6 +1,7 @@
 """Is mantigi katmani (MySQL 8): tum SQL burada, arayuz (app.py) SQL bilmez."""
 import hashlib
 import hmac
+import random
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -15,7 +16,6 @@ class BankaHatasi(Exception):
 
 # ---------- Parola / giris ----------
 def hash_password(parola):
-    # Bankacilik_Sistemi_1.sql'deki SHA2(parola, 256) ile ayni sonucu uretir
     return hashlib.sha256(parola.encode("utf-8")).hexdigest()
 
 
@@ -47,10 +47,55 @@ def parse_amount(text):
     return d
 
 
+def _yeni_iban():
+    return "TR" + "".join(str(random.randint(0, 9)) for _ in range(24))
+
+
 # ---------- Musteri islemleri ----------
+def profil_getir(musteri_id):
+    rows = query(
+        "SELECT tc_kimlik_no, ad, soyad, email, telefon, adres, musteri_tipi "
+        "FROM Musteri WHERE musteri_id = ?", musteri_id)
+    if not rows:
+        raise BankaHatasi("Müşteri profili bulunamadı.")
+    return rows[0]
+
+
+def profil_guncelle(musteri_id, email, telefon, adres):
+    email = email.strip()
+    telefon = telefon.strip()
+    adres = adres.strip()
+    if not email or "@" not in email:
+        raise BankaHatasi("Geçerli bir e-posta adresi girin.")
+    if not telefon:
+        raise BankaHatasi("Telefon numarası boş bırakılamaz.")
+    with transaction() as cur:
+        cur.execute("SELECT musteri_id FROM Musteri WHERE email = ? AND musteri_id <> ?", email, musteri_id)
+        if cur.fetchone():
+            raise BankaHatasi("Bu e-posta adresi başka bir müşteriye kayıtlı.")
+        cur.execute("UPDATE Musteri SET email = ?, telefon = ?, adres = ? WHERE musteri_id = ?",
+                    email, telefon, adres or None, musteri_id)
+
+
 def hesaplarim(musteri_id):
     return query("SELECT hesap_id, iban, hesap_tur, bakiye, para_birimi, durum "
                  "FROM Hesap WHERE musteri_id = ? ORDER BY hesap_id", musteri_id)
+
+
+def hesap_ac(musteri_id, hesap_tur, para_birimi):
+    if hesap_tur not in ("VADESIZ", "VADELI", "DOVIZ"):
+        raise BankaHatasi("Geçersiz hesap türü.")
+    if para_birimi not in ("TRY", "USD", "EUR"):
+        raise BankaHatasi("Geçersiz para birimi.")
+    if hesap_tur == "DOVIZ" and para_birimi == "TRY":
+        raise BankaHatasi("Döviz hesabı için USD veya EUR seçin.")
+    with transaction() as cur:
+        iban = _yeni_iban()
+        cur.execute(
+            "INSERT INTO Hesap (iban, musteri_id, hesap_tur, bakiye, para_birimi, acilis_tarihi, durum) "
+            "VALUES (?, ?, ?, 0.00, ?, CURRENT_DATE, 'AKTIF')",
+            iban, musteri_id, hesap_tur, para_birimi)
+        return iban
 
 
 def islem_gecmisi(musteri_id):
@@ -132,12 +177,102 @@ def kredilerim(musteri_id):
                  "FROM Kredi WHERE musteri_id = ? ORDER BY kredi_id DESC", musteri_id)
 
 
+def kredi_taksit_ode(musteri_id, kredi_id, hesap_id, tutar_text):
+    tutar = parse_amount(tutar_text)
+    with transaction() as cur:
+        cur.execute("SELECT kalan_borc, durum FROM Kredi WHERE kredi_id = ? AND musteri_id = ? FOR UPDATE",
+                    kredi_id, musteri_id)
+        k = cur.fetchone()
+        if not k or k.durum != "AKTIF":
+            raise BankaHatasi("Yalnızca aktif krediler için taksit ödenebilir.")
+        if tutar > k.kalan_borc:
+            raise BankaHatasi(f"Ödeme tutarı kalan borcu ({k.kalan_borc}) aşamaz.")
+        cur.execute("SELECT bakiye, durum, para_birimi FROM Hesap WHERE hesap_id = ? AND musteri_id = ? FOR UPDATE",
+                    hesap_id, musteri_id)
+        h = cur.fetchone()
+        if not h or h.durum != "AKTIF" or h.para_birimi != "TRY":
+            raise BankaHatasi("Ödeme için aktif bir TRY hesabı seçin.")
+        if h.bakiye < tutar:
+            raise BankaHatasi("Yetersiz bakiye.")
+        yeni_borc = k.kalan_borc - tutar
+        yeni_durum = "KAPANDI" if yeni_borc == 0 else "AKTIF"
+        cur.execute("UPDATE Hesap SET bakiye = bakiye - ? WHERE hesap_id = ?", tutar, hesap_id)
+        cur.execute("UPDATE Kredi SET kalan_borc = ?, durum = ? WHERE kredi_id = ?",
+                    yeni_borc, yeni_durum, kredi_id)
+        cur.execute("INSERT INTO Islem (gonderen_hesap_id, alici_hesap_id, islem_turu, miktar, aciklama) "
+                    "VALUES (?, NULL, 'PARA_CEKME', ?, ?)",
+                    hesap_id, tutar, f"Kredi taksit ödemesi #{kredi_id}")
+
+
+def kartlarim(musteri_id):
+    return query("SELECT kart_id, kart_numarasi, limit_miktari, guncel_borc, son_kullanma_tarihi "
+                 "FROM KrediKarti WHERE musteri_id = ? ORDER BY kart_id", musteri_id)
+
+
+def kart_borc_ode(musteri_id, kart_id, hesap_id, tutar_text):
+    tutar = parse_amount(tutar_text)
+    with transaction() as cur:
+        cur.execute("SELECT guncel_borc FROM KrediKarti WHERE kart_id = ? AND musteri_id = ? FOR UPDATE",
+                    kart_id, musteri_id)
+        kk = cur.fetchone()
+        if not kk:
+            raise BankaHatasi("Kredi kartı bulunamadı.")
+        if kk.guncel_borc <= 0:
+            raise BankaHatasi("Bu kartın ödenecek borcu yok.")
+        if tutar > kk.guncel_borc:
+            raise BankaHatasi(f"Ödeme tutarı güncel borcu ({kk.guncel_borc}) aşamaz.")
+        cur.execute("SELECT bakiye, durum, para_birimi FROM Hesap WHERE hesap_id = ? AND musteri_id = ? FOR UPDATE",
+                    hesap_id, musteri_id)
+        h = cur.fetchone()
+        if not h or h.durum != "AKTIF" or h.para_birimi != "TRY":
+            raise BankaHatasi("Ödeme için aktif bir TRY hesabı seçin.")
+        if h.bakiye < tutar:
+            raise BankaHatasi("Yetersiz bakiye.")
+        cur.execute("UPDATE Hesap SET bakiye = bakiye - ? WHERE hesap_id = ?", tutar, hesap_id)
+        cur.execute("UPDATE KrediKarti SET guncel_borc = guncel_borc - ? WHERE kart_id = ?", tutar, kart_id)
+        cur.execute("INSERT INTO Islem (gonderen_hesap_id, alici_hesap_id, islem_turu, miktar, aciklama) "
+                    "VALUES (?, NULL, 'PARA_CEKME', ?, ?)",
+                    hesap_id, tutar, f"Kredi kartı borç ödemesi #{kart_id}")
+
+
 # ---------- Personel islemleri ----------
+def subeler():
+    return query("SELECT sube_id, sube_adi, sehir, adres, telefon FROM Sube ORDER BY sube_id")
+
+
 def musteri_ara(terim):
     terim = terim.strip()
     return query("SELECT musteri_id, tc_kimlik_no, ad_soyad, sube_adi, hesap_sayisi, toplam_varlik "
                  "FROM vw_musteri_finansal_ozet WHERE tc_kimlik_no = ? OR ad_soyad LIKE ? "
                  "ORDER BY musteri_id LIMIT 200", terim, f"%{terim}%")
+
+
+def musteri_ekle(tc, ad, soyad, email, telefon, adres, musteri_tipi, sube_id):
+    tc = tc.strip()
+    ad, soyad = ad.strip(), soyad.strip()
+    email, telefon, adres = email.strip(), telefon.strip(), adres.strip()
+    if len(tc) != 11 or not tc.isdigit():
+        raise BankaHatasi("TC kimlik numarası 11 haneli rakam olmalıdır.")
+    if not ad or not soyad or not email or not telefon:
+        raise BankaHatasi("Ad, soyad, e-posta ve telefon zorunludur.")
+    if musteri_tipi not in ("BIREYSEL", "KURUMSAL"):
+        raise BankaHatasi("Geçersiz müşteri tipi.")
+    with transaction() as cur:
+        cur.execute("SELECT 1 FROM Musteri WHERE tc_kimlik_no = ? OR email = ?", tc, email)
+        if cur.fetchone():
+            raise BankaHatasi("Bu TC kimlik no veya e-posta zaten kayıtlı.")
+        cur.execute(
+            "INSERT INTO Musteri (tc_kimlik_no, ad, soyad, email, telefon, adres, musteri_tipi, sube_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            tc, ad, soyad, email, telefon, adres or None, musteri_tipi, int(sube_id))
+
+
+def musteri_detay(musteri_id):
+    return {
+        "hesaplar": hesaplarim(musteri_id),
+        "krediler": kredilerim(musteri_id),
+        "kartlar": kartlarim(musteri_id),
+    }
 
 
 def bekleyen_krediler():
@@ -169,16 +304,30 @@ def kredi_karar(kredi_id, onay):
                     h.hesap_id, k.ana_para, f"Kredi kullandırımı #{kredi_id}")
 
 
-# ---------- Admin raporlari ----------
+# ---------- Admin raporlari ve yonetim ----------
 def genel_ozet():
-    r = query("SELECT (SELECT COALESCE(SUM(bakiye), 0) FROM Hesap WHERE durum = 'AKTIF'), "
-              "(SELECT COALESCE(SUM(kalan_borc), 0) FROM Kredi WHERE durum = 'AKTIF')")[0]
-    return r[0], r[1]
+    r = query(
+        "SELECT "
+        "(SELECT COALESCE(SUM(bakiye), 0) FROM Hesap WHERE durum = 'AKTIF' AND para_birimi = 'TRY'), "
+        "(SELECT COALESCE(AVG(bakiye), 0) FROM Hesap WHERE durum = 'AKTIF' AND para_birimi = 'TRY'), "
+        "(SELECT COALESCE(SUM(kalan_borc), 0) FROM Kredi WHERE durum = 'AKTIF'), "
+        "(SELECT COALESCE(AVG(kalan_borc), 0) FROM Kredi WHERE durum = 'AKTIF')"
+    )[0]
+    return r[0], r[1], r[2], r[3]
 
 
 def sube_istatistik():
     return query("SELECT sube_adi, sehir, toplam_islem_adedi, toplam_hacim "
                  "FROM vw_sube_islem_performansi ORDER BY toplam_hacim DESC")
+
+
+def sube_ekle(sube_adi, sehir, adres, telefon):
+    sube_adi, sehir = sube_adi.strip(), sehir.strip()
+    if not sube_adi or not sehir:
+        raise BankaHatasi("Şube adı ve şehir zorunludur.")
+    with transaction() as cur:
+        cur.execute("INSERT INTO Sube (sube_adi, sehir, adres, telefon) VALUES (?, ?, ?, ?)",
+                    sube_adi, sehir, adres.strip() or None, telefon.strip() or None)
 
 
 def hacim_raporu(bas_text, bit_text):
@@ -195,3 +344,23 @@ def hacim_raporu(bas_text, bit_text):
 def personel_listesi():
     return query("SELECT p.personel_id, CONCAT(p.ad, ' ', p.soyad), p.gorev, p.maas, s.sube_adi "
                  "FROM Personel p JOIN Sube s ON p.sube_id = s.sube_id ORDER BY p.personel_id")
+
+
+def personel_ekle(ad, soyad, gorev, maas_text, sube_id):
+    ad, soyad, gorev = ad.strip(), soyad.strip(), gorev.strip()
+    if not ad or not soyad or not gorev:
+        raise BankaHatasi("Ad, soyad ve görev zorunludur.")
+    maas = parse_amount(maas_text)
+    with transaction() as cur:
+        cur.execute("INSERT INTO Personel (ad, soyad, gorev, maas, sube_id) VALUES (?, ?, ?, ?, ?)",
+                    ad, soyad, gorev, maas, int(sube_id))
+
+
+def personel_guncelle(personel_id, gorev, maas_text, sube_id):
+    gorev = gorev.strip()
+    if not gorev:
+        raise BankaHatasi("Görev boş bırakılamaz.")
+    maas = parse_amount(maas_text)
+    with transaction() as cur:
+        cur.execute("UPDATE Personel SET gorev = ?, maas = ?, sube_id = ? WHERE personel_id = ?",
+                    gorev, maas, int(sube_id), int(personel_id))
